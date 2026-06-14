@@ -1,0 +1,72 @@
+# ==============================================================================
+# 02-config.yaml
+# Security & Configuration Layer: Kubernetes Secret + ConfigMap.
+#
+# WHY THIS EXISTS:
+#   Hardcoding passwords or config values directly in a Deployment YAML is a
+#   security anti-pattern. Kubernetes provides two dedicated objects:
+#     - Secret: For sensitive data (passwords, tokens, keys). Values are
+#               base64-encoded and access-controlled via RBAC.
+#     - ConfigMap: For non-sensitive configuration data (host names, env names).
+#
+# BEST PRACTICE NOTE:
+#   In production, use 'stringData' (shown here) over 'data' for readability
+#   during authoring — Kubernetes automatically base64-encodes stringData values
+#   before storing them. Never commit files with real production secrets to Git.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Secret: Stores the MySQL root password securely.
+#
+# The value "SuperSecretPassword123" is stored using stringData, which means
+# Kubernetes handles the base64 encoding internally.
+#
+# To verify encoding manually:
+#   echo -n "SuperSecretPassword123" | base64
+#   Output: U3VwZXJTZWNyZXRQYXNzd29yZDEyMw==
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mysql-secrets
+  namespace: default
+  labels:
+    app: mysql
+    tier: config
+type: Opaque
+stringData:
+  # This key is referenced by the MySQL Deployment as an environment variable.
+  # Key name must exactly match what the MySQL container expects via
+  # MYSQL_ROOT_PASSWORD → valueFrom.secretKeyRef.key
+  db-root-password: "SuperSecretPassword123"
+
+---
+
+# ------------------------------------------------------------------------------
+# ConfigMap: Stores non-sensitive application configuration.
+#
+# These values are injected into the web application pods as environment
+# variables. Using a ConfigMap means you can change config without rebuilding
+# your Docker image — just update the ConfigMap and rolling-restart the pods.
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: default
+  labels:
+    app: web-app
+    tier: config
+data:
+  # DB_HOST: Points to the MySQL ClusterIP Service by its DNS name.
+  # Inside a Kubernetes cluster, services are discoverable via DNS as:
+  #   <service-name>.<namespace>.svc.cluster.local
+  # The short form '<service-name>' also works within the same namespace.
+  DB_HOST: "mysql-service"
+
+  # DB_USER: The database user the application will connect as.
+  DB_USER: "root"
+
+  # APP_ENV: Signals to the application which environment it is running in.
+  # Application code can use this to toggle logging verbosity, error pages, etc.
+  APP_ENV: "development"

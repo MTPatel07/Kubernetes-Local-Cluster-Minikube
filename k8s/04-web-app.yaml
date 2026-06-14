@@ -1,0 +1,275 @@
+# ==============================================================================
+# 04-web-app.yaml
+# Web Application Layer: Nginx Deployment (3 replicas) + NodePort Service.
+#
+# HIGH AVAILABILITY DESIGN:
+#   - 3 replicas spread across the cluster. If one pod crashes, 2 remain
+#     serving traffic while Kubernetes replaces the failed one.
+#   - Rolling Update strategy with maxUnavailable: 0 means ZERO downtime
+#     during deployments — new pods start before old ones are terminated.
+#   - Liveness Probe: Detects if a pod is stuck/unhealthy → auto-restart.
+#   - Readiness Probe: Detects if a pod is not yet ready → no traffic sent.
+#
+# DATA FLOW:
+#   External Browser → NodePort 30080 → web-app-service → 3x Nginx Pods
+#   Nginx Pods → (via env vars) → mysql-service:3306 → MySQL Pod
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Web Application Deployment
+# ------------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-app-deployment
+  namespace: default
+  labels:
+    app: web-app
+    tier: frontend
+    version: "1.0.0"
+  annotations:
+    description: "Nginx web application frontend"
+    kubernetes.io/change-cause: "Initial deployment of web-app v1.0.0"
+spec:
+  replicas: 3
+
+  selector:
+    matchLabels:
+      app: web-app
+      tier: frontend
+
+  # ── Rolling Update Strategy ────────────────────────────────────────────────
+  # maxUnavailable: 0  → NEVER take a pod down before a new one is Running
+  # maxSurge: 1        → Create 1 EXTRA pod above replicas during updates
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+  template:
+    metadata:
+      labels:
+        app: web-app
+        tier: frontend
+        version: "1.0.0"
+    spec:
+      # ── Pod Anti-Affinity ────────────────────────────────────────────────────
+      # Prefer to spread the 3 replicas across DIFFERENT nodes.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - web-app
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: web-app
+          image: nginx:alpine
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+
+          # ── Environment Variables from ConfigMap ──────────────────────────────
+          # envFrom injects ALL keys from the ConfigMap as env vars in one go.
+          # Adds: DB_HOST, DB_USER, APP_ENV to every web-app container.
+          envFrom:
+            - configMapRef:
+                name: app-config
+
+          # ── Pod Metadata as Env Vars ─────────────────────────────────────────
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+          # ── Liveness Probe ───────────────────────────────────────────────────
+          # "Is this pod still alive?"
+          # After 3 consecutive failures, Kubernetes KILLS and RESTARTS the pod.
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          # ── Readiness Probe ──────────────────────────────────────────────────
+          # "Is this pod READY to receive traffic?"
+          # Kubernetes does NOT send traffic to a pod until this succeeds.
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+
+          # ── Startup Probe ────────────────────────────────────────────────────
+          # Disables liveness/readiness until this passes — protects slow starters.
+          startupProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 0
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 10
+            successThreshold: 1
+
+          # ── Resource Requests & Limits ────────────────────────────────────────
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
+
+          # ── Custom HTML via postStart hook ───────────────────────────────────
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    cat > /usr/share/nginx/html/index.html << 'EOF'
+                    <!DOCTYPE html>
+                    <html lang="en">
+                    <head>
+                      <meta charset="UTF-8">
+                      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                      <title>Kubernetes Demo — Minikube</title>
+                      <style>
+                        * { margin: 0; padding: 0; box-sizing: border-box; }
+                        body {
+                          font-family: 'Segoe UI', sans-serif;
+                          background: #0F172A;
+                          color: #F8FAFC;
+                          display: flex;
+                          align-items: center;
+                          justify-content: center;
+                          min-height: 100vh;
+                        }
+                        .card {
+                          background: #1E293B;
+                          border: 1px solid #334155;
+                          border-radius: 16px;
+                          padding: 48px;
+                          text-align: center;
+                          max-width: 600px;
+                          width: 90%;
+                        }
+                        h1 { color: #60A5FA; font-size: 2rem; margin-bottom: 8px; }
+                        .badge {
+                          display: inline-block;
+                          background: #10B981;
+                          color: white;
+                          padding: 4px 16px;
+                          border-radius: 99px;
+                          font-size: 0.8rem;
+                          font-weight: 600;
+                          margin-bottom: 24px;
+                        }
+                        p { color: #94A3B8; line-height: 1.7; }
+                        .info { margin-top: 24px; text-align: left; }
+                        .info-row {
+                          display: flex;
+                          justify-content: space-between;
+                          padding: 10px 0;
+                          border-bottom: 1px solid #334155;
+                          font-size: 0.875rem;
+                        }
+                        .label { color: #64748B; }
+                        .value { color: #60A5FA; font-family: monospace; }
+                      </style>
+                    </head>
+                    <body>
+                      <div class="card">
+                        <h1>⚙️ Kubernetes Demo</h1>
+                        <div class="badge">● Running on Minikube</div>
+                        <p>This pod is part of a <strong>3-replica Deployment</strong>.<br>
+                        Delete this pod — Kubernetes will auto-heal it in seconds!</p>
+                        <div class="info">
+                          <div class="info-row">
+                            <span class="label">Environment</span>
+                            <span class="value">development</span>
+                          </div>
+                          <div class="info-row">
+                            <span class="label">Database Host</span>
+                            <span class="value">mysql-service:3306</span>
+                          </div>
+                          <div class="info-row">
+                            <span class="label">Stack</span>
+                            <span class="value">Nginx + MySQL on Minikube</span>
+                          </div>
+                          <div class="info-row">
+                            <span class="label">Strategy</span>
+                            <span class="value">RollingUpdate (maxUnavailable: 0)</span>
+                          </div>
+                        </div>
+                      </div>
+                    </body>
+                    </html>
+                    EOF
+
+      terminationGracePeriodSeconds: 30
+
+---
+
+# ------------------------------------------------------------------------------
+# Web Application Service (NodePort)
+# Exposes the web app to the outside world via a fixed port on the Minikube node.
+#
+# Traffic: Browser → http://<minikube-ip>:30080 → Service → Nginx Pods
+# To get minikube-ip: run `minikube ip`
+# Or use: `minikube service web-app-service --url`
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-app-service
+  namespace: default
+  labels:
+    app: web-app
+    tier: frontend
+spec:
+  type: NodePort
+  selector:
+    app: web-app
+    tier: frontend
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 80
+      nodePort: 30080

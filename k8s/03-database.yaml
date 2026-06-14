@@ -1,0 +1,187 @@
+# ==============================================================================
+# 03-database.yaml
+# Database Layer: MySQL Deployment + ClusterIP Service.
+#
+# ARCHITECTURE DECISIONS:
+#   - Single replica (replicas: 1): MySQL requires careful coordination for
+#     multi-replica setups (via StatefulSets + replication). For this learning
+#     project, a single replica Deployment demonstrates PVC-backed persistence.
+#   - ClusterIP Service: MySQL is NOT exposed outside the cluster. Only pods
+#     inside the cluster (like the web-app) can reach it on port 3306.
+#     This is a fundamental security principle — databases are never public.
+#
+# DATA FLOW:
+#   Web App Pod → mysql-service:3306 (ClusterIP) → MySQL Pod → PVC → /mnt/data/mysql
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# MySQL Deployment
+# ------------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mysql-deployment
+  namespace: default
+  labels:
+    app: mysql
+    tier: database
+    version: "8.0"
+spec:
+  # Single replica — do not increase without a proper MySQL HA setup (Group
+  # Replication or InnoDB Cluster with a StatefulSet)
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: mysql
+      tier: database
+
+  # Recreate strategy: Stop the old pod BEFORE starting a new one.
+  # This is REQUIRED for MySQL because two instances cannot write to the same
+  # PVC simultaneously — it would cause data corruption.
+  strategy:
+    type: Recreate
+
+  template:
+    metadata:
+      labels:
+        app: mysql
+        tier: database
+        version: "8.0"
+    spec:
+      # ── Init Container ──────────────────────────────────────────────────────
+      # Runs BEFORE the main MySQL container starts. Clears any leftover files
+      # that MySQL leaves behind on ungraceful shutdowns (e.g., mysql.sock).
+      # This prevents "Another MySQL daemon already running" startup errors.
+      initContainers:
+        - name: mysql-init-cleanup
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "Cleaning up any leftover MySQL socket files..."
+              rm -f /var/lib/mysql/mysql.sock
+              rm -f /var/lib/mysql/*.pid
+              echo "Init cleanup complete."
+          volumeMounts:
+            - name: mysql-storage
+              mountPath: /var/lib/mysql
+
+      # ── Main Containers ─────────────────────────────────────────────────────
+      containers:
+        - name: mysql
+          image: mysql:8.0
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name: mysql
+              containerPort: 3306
+              protocol: TCP
+
+          # ── Environment Variables ────────────────────────────────────────────
+          env:
+            # Pull the root password from the Secret (not hardcoded).
+            # valueFrom.secretKeyRef reads the 'db-root-password' key from
+            # the 'mysql-secrets' Secret object.
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secrets
+                  key: db-root-password
+
+            # Create a default database on first startup.
+            - name: MYSQL_DATABASE
+              value: "appdb"
+
+            # Allow root login from any host (for learning purposes).
+            - name: MYSQL_ROOT_HOST
+              value: "%"
+
+          # ── Volume Mounts ────────────────────────────────────────────────────
+          volumeMounts:
+            # Mount the PVC to the standard MySQL data directory.
+            # All database files (tables, logs, etc.) are written here,
+            # which maps through the PVC → PV → /mnt/data/mysql on the host.
+            - name: mysql-storage
+              mountPath: /var/lib/mysql
+
+          # ── Resource Limits ──────────────────────────────────────────────────
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "250m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+
+          # ── Liveness Probe ───────────────────────────────────────────────────
+          # Checks if the MySQL server is alive and responding to queries.
+          # If this fails 3 times, Kubernetes restarts the container.
+          livenessProbe:
+            exec:
+              command:
+                - mysqladmin
+                - ping
+                - -h
+                - localhost
+                - -u
+                - root
+                - -pSuperSecretPassword123
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          # ── Readiness Probe ──────────────────────────────────────────────────
+          # The service will NOT route traffic to this pod until it's ready.
+          readinessProbe:
+            exec:
+              command:
+                - mysqladmin
+                - ping
+                - -h
+                - localhost
+                - -u
+                - root
+                - -pSuperSecretPassword123
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+      # ── Volumes ──────────────────────────────────────────────────────────────
+      volumes:
+        - name: mysql-storage
+          persistentVolumeClaim:
+            claimName: mysql-pvc
+
+      terminationGracePeriodSeconds: 60
+
+---
+
+# ------------------------------------------------------------------------------
+# MySQL Service (ClusterIP)
+# Provides a stable internal DNS name and IP for reaching MySQL pods.
+# DNS: mysql-service.default.svc.cluster.local → ClusterIP → MySQL Pod :3306
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql-service
+  namespace: default
+  labels:
+    app: mysql
+    tier: database
+spec:
+  type: ClusterIP
+  selector:
+    app: mysql
+    tier: database
+  ports:
+    - name: mysql
+      protocol: TCP
+      port: 3306
+      targetPort: 3306

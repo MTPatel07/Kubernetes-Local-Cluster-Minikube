@@ -1,0 +1,75 @@
+# ==============================================================================
+# 01-storage.yaml
+# Storage Layer: PersistentVolume + PersistentVolumeClaim for MySQL data.
+#
+# WHY THIS EXISTS:
+#   By default, any data written inside a container is lost when the container
+#   restarts. A PersistentVolume (PV) provisions a slice of real disk storage
+#   on the Minikube host node. The PersistentVolumeClaim (PVC) is how a
+#   workload (like MySQL) "claims" and locks a portion of that storage.
+#
+# DATA FLOW:
+#   MySQL Pod → PVC (mysql-pvc) → PV (mysql-pv) → /mnt/data/mysql (host disk)
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# PersistentVolume: The actual storage resource on the host machine.
+# Uses 'hostPath' which maps a directory on the Minikube VM's local filesystem.
+# This is the correct provisioner for single-node Minikube setups.
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mysql-pv
+  labels:
+    type: local
+    app: mysql
+    tier: storage
+spec:
+  # StorageClass must match the PVC's storageClassName below.
+  # 'manual' means we are manually provisioning (no dynamic provisioner).
+  storageClassName: manual
+
+  capacity:
+    storage: 1Gi
+
+  # ReadWriteOnce: Only one node can mount this volume at a time (correct for MySQL).
+  accessModes:
+    - ReadWriteOnce
+
+  # Retain: When the PVC is deleted, the PV and its data are NOT deleted.
+  # This is safer than 'Delete' — prevents accidental data loss.
+  persistentVolumeReclaimPolicy: Retain
+
+  # hostPath: Maps to a real directory inside the Minikube VM.
+  # Minikube creates this directory automatically if it does not exist.
+  hostPath:
+    path: /mnt/data/mysql
+    type: DirectoryOrCreate
+
+---
+
+# ------------------------------------------------------------------------------
+# PersistentVolumeClaim: The "request" that MySQL makes for storage.
+# Kubernetes will match this claim to the PV above based on:
+#   - storageClassName: manual (must match PV)
+#   - accessModes: ReadWriteOnce (must match PV)
+#   - storage: 1Gi (must be <= PV capacity)
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mysql-pvc
+  namespace: default
+  labels:
+    app: mysql
+    tier: storage
+spec:
+  storageClassName: manual
+
+  accessModes:
+    - ReadWriteOnce
+
+  resources:
+    requests:
+      storage: 1Gi
